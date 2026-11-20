@@ -1,4 +1,5 @@
-"""端到端自测：写偏斜（撤班样例）、锁等待、超时回滚与重跑、blocked 未阻塞分支。
+"""端到端自测：写偏斜（撤班样例）、锁等待、超时回滚与重跑、blocked 未阻塞分支，
+以及迁移撤回演练（排队撤回 / 持锁撤回 / 超时释放 / 全局互斥）。
 
 用法：
   docker compose up -d --build 之后：
@@ -8,9 +9,16 @@
 """
 import os
 import sys
+import time
+
+import psycopg2
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app"))
 
+from drill import (  # noqa: E402
+    CANCELED, LOCK_HELD, QUEUED, RELEASED, TIMED_OUT,
+    DrillError, DrillManager, MigrationDrill,
+)
 from engine import run_experiment  # noqa: E402
 from presets import PRESETS  # noqa: E402
 from script_parser import ScriptError, parse_script  # noqa: E402
@@ -161,12 +169,168 @@ COMMIT;"""
     check("未命中任何行，余额不变（1000）", bal == 1000, f"got {bal}")
 
 
+def _columns_of_orders():
+    """用独立连接核对 orders 的实际列（不经过演练引擎自己的连接）。"""
+    conn = psycopg2.connect(**conninfo())
+    conn.autocommit = True
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name = 'orders' ORDER BY ordinal_position")
+        cols = [r[0] for r in cur.fetchall()]
+        cur.execute("SELECT count(*) FROM orders")
+        n = cur.fetchone()[0]
+        cur.close()
+        return cols, n
+    finally:
+        conn.close()
+
+
+def _start_drill(timeout=15.0):
+    drill = MigrationDrill(conninfo(), timeout)
+    drill.start()
+    return drill
+
+
+def test_drill_queued_cancel():
+    print("== 迁移撤回演练 · 时机①：迁移排队时撤回 ==")
+    drill = _start_drill()
+    snap = drill.snapshot()
+    check("演练进入排队状态", snap["state"] == QUEUED, snap["state"])
+
+    chain = snap["wait_chain"]
+    nodes = {n["session"]: n for n in chain["nodes"]}
+    check("S1 持有已授予的 AccessShareLock",
+          nodes["S1"]["lock_mode"] == "AccessShareLock" and nodes["S1"]["granted"] is True)
+    check("S2 的 AccessExclusiveLock 未授予、在排队",
+          nodes["S2"]["lock_mode"] == "AccessExclusiveLock" and nodes["S2"]["granted"] is False)
+    check("S2 实况被 S1 阻塞", nodes["S2"]["blocker_roles"] == ["S1"],
+          str(nodes["S2"]["blocker_roles"]))
+    check("S3 实况被 S2 阻塞（等待链 S1←S2←S3）",
+          nodes["S3"]["blocker_roles"] == ["S2"], str(nodes["S3"]["blocker_roles"]))
+    check("等待链文字标明持锁与排队", "持锁：S1" in chain["text"] and "S3（排队）" in chain["text"],
+          chain["text"])
+
+    # 撤回前先在旧读原事务里查询一次，确认旧读一直可用
+    probe = drill.probe_old_read()
+    check("撤回前旧读可在原事务继续查询", probe["ok"] and probe["rows"][0][0] == 3,
+          str(probe.get("rows")))
+
+    drill.cancel_migration()
+    snap = drill.snapshot()
+    check("撤回后状态为 migration_canceled", snap["state"] == CANCELED, snap["state"])
+    v = snap["verification"]
+    check("撤回时机标记为 queued", v["timing"] == "queued")
+    check("表结构保持原样（无 note 列）", v["structure"]["structure_ok"],
+          str(v["structure"]["columns"]))
+    check("S3 新查询成功返回 3 行",
+          v["s3"]["ok"] and len(v["s3"]["rows"]) == 3, str(v["s3"].get("error")))
+    check("S3 结果里没有 note 列",
+          v["s3"]["ok"] and "note" not in v["s3"]["columns"], str(v["s3"]["columns"]))
+    check("旧读未结束：撤回后仍在原事务查询成功",
+          v["s1_probe"] and v["s1_probe"]["ok"], str(v["s1_probe"]))
+
+    cols, n = _columns_of_orders()
+    check("独立连接复核：orders 仍是 4 列 3 行",
+          cols == ["id", "order_no", "total", "status"] and n == 3, f"{cols} / {n} 行")
+    check("旧读事务此刻仍打开", drill.s1.txn_open)
+    drill.release()
+    check("释放后进入 released 终态", drill.snapshot()["state"] == RELEASED)
+
+
+def test_drill_lock_held_cancel():
+    print("== 迁移撤回演练 · 时机②：旧读结束、迁移持锁后撤回 ==")
+    drill = _start_drill()
+    drill.end_old_read()
+    snap = drill.snapshot()
+    check("结束旧读后进入 lock_held 状态", snap["state"] == LOCK_HELD, snap["state"])
+    nodes = {n["session"]: n for n in snap["wait_chain"]["nodes"]}
+    check("S2 已持有已授予的 AccessExclusiveLock",
+          nodes["S2"]["lock_mode"] == "AccessExclusiveLock"
+          and nodes["S2"]["granted"] is True, str(nodes["S2"]))
+    check("S3 仍被 S2 阻塞", "S2" in nodes["S3"]["blocker_roles"],
+          str(nodes["S3"]["blocker_roles"]))
+    check("S1 连接已关闭", snap["sessions"]["S1"]["closed"])
+
+    drill.cancel_migration()
+    snap = drill.snapshot()
+    v = snap["verification"]
+    check("撤回时机标记为 lock_held", v["timing"] == "lock_held")
+    check("持锁后撤回，表结构仍保持原样", v["structure"]["structure_ok"],
+          str(v["structure"]["columns"]))
+    check("S3 新查询成功返回 3 行且无 note 列",
+          v["s3"]["ok"] and len(v["s3"]["rows"]) == 3
+          and "note" not in v["s3"]["columns"], str(v["s3"]))
+    check("旧读已结束，核对项里无 s1_probe", v["s1_probe"] is None)
+    cols, n = _columns_of_orders()
+    check("独立连接复核：orders 仍是 4 列 3 行",
+          cols == ["id", "order_no", "total", "status"] and n == 3, f"{cols} / {n} 行")
+    drill.release()
+
+
+def test_drill_timeout_and_rerun():
+    print("== 迁移撤回演练 · 超时释放与重跑 ==")
+    drill = _start_drill(timeout=2.0)
+    check("短超时演练进入排队状态", drill.snapshot()["state"] == QUEUED)
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline and drill.snapshot()["state"] not in (TIMED_OUT,):
+        time.sleep(0.1)
+    check("超时后进入 timed_out 终态", drill.snapshot()["state"] == TIMED_OUT,
+          drill.snapshot()["state"])
+    check("超时后三条会话连接全部关闭",
+          all(s.closed for s in (drill.s1, drill.s2, drill.s3)))
+    cols, n = _columns_of_orders()
+    check("超时清理后 orders 仍是 4 列 3 行",
+          cols == ["id", "order_no", "total", "status"] and n == 3, f"{cols} / {n} 行")
+
+    # 终态上再操作应被拒绝
+    try:
+        drill.cancel_migration()
+        check("终态上拒绝再次撤回", False)
+    except DrillError:
+        check("终态上拒绝再次撤回", True)
+
+    # 重跑：新一轮从样例数据重新建立等待链
+    drill2 = _start_drill(timeout=15.0)
+    check("超时后可立即重跑并再次形成等待链",
+          drill2.snapshot()["state"] == QUEUED)
+    drill2.cancel_migration()
+    check("重跑后的撤回核对通过",
+          drill2.snapshot()["verification"]["structure"]["structure_ok"])
+    drill2.release()
+
+
+def test_drill_manager_mutex():
+    print("== 迁移撤回演练 · 管理器互斥 ==")
+    mgr = DrillManager()
+    released = []
+    snap = mgr.start(conninfo(), 15.0, on_terminal=lambda d: released.append(d.state))
+    check("管理器启动演练成功", snap["state"] == QUEUED)
+    try:
+        mgr.start(conninfo(), 15.0, on_terminal=lambda d: None)
+        check("演练进行中拒绝再开一轮", False)
+    except DrillError:
+        check("演练进行中拒绝再开一轮", True)
+    mgr.action("cancel_migration")
+    check("撤回后管理器快照为终态", mgr.snapshot()["state"] == CANCELED)
+    check("终态回调被触发（用于释放全局运行锁）", released == [CANCELED], str(released))
+    # 终态之后允许再开一轮
+    snap2 = mgr.start(conninfo(), 15.0, on_terminal=lambda d: None)
+    check("终态后允许重新开始", snap2["state"] == QUEUED)
+    mgr.action("release")
+
+
 def main():
     test_parser()
     test_write_skew()
     test_lock_wait()
     test_timeout_and_rerun()
     test_no_block_branch()
+    test_drill_queued_cancel()
+    test_drill_lock_held_cancel()
+    test_drill_timeout_and_rerun()
+    test_drill_manager_mutex()
     print()
     if FAILURES:
         print(f"共 {len(FAILURES)} 项失败：")

@@ -32,6 +32,8 @@
            padding: 7px 16px; font-size: 14px; cursor: pointer; }
   button:disabled { opacity: .55; cursor: wait; }
   button.secondary { background: #fff; color: var(--accent); border: 1px solid var(--accent); }
+  button.danger { background: var(--bad); }
+  button.warn { background: var(--warn); }
   select, input[type=number] { padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; }
   input[type=number] { width: 72px; }
   .hint { color: var(--muted); font-size: 12.5px; }
@@ -55,12 +57,29 @@
            font: 12px/1.45 ui-monospace, Menlo, Consolas, monospace; }
   .sess { font-weight: 700; } .sess.A { color: #7c3aed; } .sess.B { color: #0d9488; }
   .sess.SYS { color: var(--muted); }
+  .sess.S1 { color: #7c3aed; } .sess.S2 { color: #c2410c; } .sess.S3 { color: #0d9488; }
   .err { color: var(--bad); } .muted { color: var(--muted); }
   .mini { margin-top: 6px; } .mini th, .mini td { padding: 2px 6px; font-size: 12px; }
   h3.sub { font-size: 14px; margin: 14px 0 6px; }
   #status { color: var(--muted); }
   .error-banner { background: var(--bad-bg); color: var(--bad); border: 1px solid var(--bad);
                   border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; }
+  .tabs { display: flex; gap: 8px; margin: 4px 0 16px; }
+  .tabs button { background: #fff; color: var(--ink); border: 1px solid var(--line); }
+  .tabs button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .tabpane { display: none; } .tabpane.active { display: block; }
+  .step-list { margin: 8px 0 0; padding-left: 20px; color: var(--ink); }
+  .step-list li { margin: 3px 0; }
+  .chain-box { background: #f8fafc; border: 1px solid var(--line); border-radius: 8px;
+               padding: 10px 12px; margin: 8px 0; font-size: 13px; }
+  .chain-box .arrow { font-weight: 700; color: var(--accent); }
+  .verdict { border-radius: 8px; padding: 10px 14px; margin: 8px 0; font-weight: 600; }
+  .verdict.pass { background: var(--ok-bg); color: var(--ok); }
+  .verdict.fail { background: var(--bad-bg); color: var(--bad); }
+  ul.checks { margin: 6px 0; padding-left: 20px; }
+  ul.checks li { margin: 3px 0; }
+  .ok-text { color: var(--ok); font-weight: 600; }
+  .bad-text { color: var(--bad); font-weight: 600; }
 </style>
 </head>
 <body>
@@ -70,6 +89,13 @@
      <b>SERIALIZABLE</b> 下各跑一轮，对比事务结局与最终数据。改隔离级别之前，先看看数据会变成什么样。</p>
 </header>
 <main>
+  <div class="tabs">
+    <button type="button" id="tabExp" class="active">隔离级别沙箱</button>
+    <button type="button" id="tabDrill">迁移撤回演练</button>
+  </div>
+
+  <!-- ============ 原有：隔离级别沙箱 ============ -->
+  <section class="tabpane active" id="paneExp">
   <section class="panel">
     <div class="row" style="margin-top:0">
       <label for="preset"><b>样例：</b></label>
@@ -102,6 +128,46 @@
   </section>
 
   <section id="results"></section>
+  </section>
+
+  <!-- ============ 新增：迁移撤回演练 ============ -->
+  <section class="tabpane" id="paneDrill">
+    <section class="panel">
+      <h3 class="sub" style="margin-top:4px">演练设定：给样例订单表 orders 加一列 note</h3>
+      <ol class="step-list">
+        <li><b class="sess S1">S1 旧读</b>：可重复读事务打开并查询 orders，事务保持打开，持有
+            <code>AccessShareLock</code>；</li>
+        <li><b class="sess S2">迁移</b>：显式事务里执行
+            <code>ALTER TABLE orders ADD COLUMN note text</code>，需要
+            <code>AccessExclusiveLock</code>，被 S1 挡住，进入锁等待队列；</li>
+        <li><b class="sess S3">新查询</b>：迁移排队后再发起 <code>SELECT * FROM orders</code>，
+            按队列排在 S2 之后等待。</li>
+      </ol>
+      <div class="hint" style="margin-top:6px">
+        页面按 <code>pg_locks</code> / <code>pg_blocking_pids()</code> 实况列出等待链。
+        值班员可<b>结束旧读</b>（S1 回滚，迁移拿到锁），也可随时<b>撤回本轮迁移</b>。
+        建议自测两种撤回时机：① 迁移还在排队时撤回；② 先结束旧读、迁移刚拿到锁时再撤回。
+      </div>
+
+      <div class="row">
+        <label for="drillTimeout">本轮超时（秒）：</label>
+        <input id="drillTimeout" type="number" min="5" max="120" step="1" value="30">
+        <button type="button" id="drillStart">开始 / 重跑一轮演练</button>
+        <span id="drillStatus" class="hint"></span>
+      </div>
+
+      <div class="row">
+        <button type="button" class="warn" id="btnEndRead" disabled>结束旧读（回滚 S1）</button>
+        <button type="button" class="danger" id="btnCancel" disabled>撤回本轮迁移（取消并回滚 S2）</button>
+        <button type="button" class="secondary" id="btnProbe" disabled>在旧读原事务里再查询一次</button>
+        <button type="button" class="secondary" id="btnRelease" disabled>释放本轮连接</button>
+      </div>
+      <div class="hint" id="drillHint"></div>
+      <div id="drillError"></div>
+    </section>
+
+    <section id="drillResult"></section>
+  </section>
 </main>
 
 <script>
@@ -122,11 +188,45 @@ const KIND_LABELS = {
   check: "核对查询",
   round_error: "本轮出错",
 };
+const DRILL_KIND_LABELS = {
+  reset: "重建样例表",
+  begin: "开启事务",
+  old_read_end: "值班员结束旧读",
+  migrate_issue: "发起迁移",
+  query_issue: "发起新查询",
+  waiting: "实况：进入等待",
+  ready: "等待链形成",
+  already_ended: "旧读已结束",
+  lock_acquired: "迁移拿到锁",
+  cancel_start: "值班员发起撤回",
+  cancel_sent: "发送取消信号",
+  cancel_failed: "取消信号失败",
+  migration_rollback: "回滚迁移事务",
+  stmt_ok: "语句完成",
+  stmt_error: "语句出错",
+  resume_timeout: "解除阻塞超时",
+  probe: "旧读原事务再查询",
+  probe_skipped: "跳过旧读再查询",
+  structure_check: "表结构核对",
+  structure_check_failed: "表结构核对失败",
+  verified: "撤回核对完成",
+  release: "释放本轮连接",
+  timeout: "超时强制清理",
+  drill_error: "演练出错",
+  chain_query_failed: "等待链查询失败",
+};
 const OUTCOME_LABELS = {
   committed: ["已提交", "ok"],
   rolled_back: ["已回滚", "neutral"],
   aborted: ["已中止", "bad"],
   unknown: ["未知", "neutral"],
+};
+const DRILL_STATE_BADGE = {
+  queued: ["排队中", "warn"],
+  lock_held: ["迁移持锁", "warn"],
+  migration_canceled: ["已撤回", "ok"],
+  released: ["已释放", "neutral"],
+  timed_out: ["超时释放", "bad"],
 };
 
 function el(tag, cls, text) {
@@ -291,6 +391,243 @@ async function run() {
 $("loadPreset").addEventListener("click", () => fillPreset(Number($("preset").value)));
 $("preset").addEventListener("change", () => fillPreset(Number($("preset").value)));
 $("run").addEventListener("click", run);
+
+/* ================= 迁移撤回演练 ================= */
+
+let drillPoll = null;
+let drillBusy = false;
+
+function switchTab(which) {
+  $("tabExp").classList.toggle("active", which === "exp");
+  $("tabDrill").classList.toggle("active", which === "drill");
+  $("paneExp").classList.toggle("active", which === "exp");
+  $("paneDrill").classList.toggle("active", which === "drill");
+  if (which === "drill") {
+    refreshDrill();
+    if (!drillPoll) drillPoll = setInterval(refreshDrill, 700);
+  } else if (drillPoll) {
+    clearInterval(drillPoll);
+    drillPoll = null;
+  }
+}
+$("tabExp").addEventListener("click", () => switchTab("exp"));
+$("tabDrill").addEventListener("click", () => switchTab("drill"));
+
+function setButtons(drill) {
+  const active = !!drill && drill.active;
+  const state = drill ? drill.state : null;
+  $("btnEndRead").disabled = drillBusy || !active || state !== "queued";
+  $("btnCancel").disabled = drillBusy || !active;
+  const s1 = drill && drill.sessions ? drill.sessions.S1 : null;
+  $("btnProbe").disabled = drillBusy || !active || !s1 || s1.closed || !s1.txn_open;
+  // 撤回完成后仍允许显式释放本轮连接；超时/已释放则无需再操作
+  $("btnRelease").disabled = drillBusy || (!active && state !== "migration_canceled");
+  $("drillStart").disabled = drillBusy;
+}
+
+function renderDrillError(msg) {
+  const box = $("drillError");
+  box.textContent = "";
+  if (msg) box.appendChild(el("div", "error-banner", msg));
+}
+
+function renderDrill(drill) {
+  setButtons(drill);
+  const box = $("drillResult");
+  box.textContent = "";
+  if (!drill) {
+    $("drillStatus").textContent = "尚未开始";
+    $("drillHint").textContent = "点击“开始 / 重跑一轮演练”，三条会话将自动建立等待链。";
+    return;
+  }
+  const [badgeText, badgeCls] = DRILL_STATE_BADGE[drill.state] || [drill.state, "neutral"];
+  $("drillStatus").textContent =
+    `状态：${drill.state_text}（已运行 ${drill.elapsed}s / 超时 ${drill.timeout_s}s）`;
+  $("drillHint").textContent = drill.active
+    ? (drill.state === "queued"
+        ? "可直接撤回（时机①）；或先结束旧读，待迁移持锁后再撤回（时机②）。"
+        : "迁移事务尚未提交，现在撤回仍能完整回滚加列。")
+    : "本轮已结束，点击“开始 / 重跑一轮演练”可从样例数据重新开始。";
+
+  const panel = el("div", "round");
+  const h2 = el("h2");
+  h2.appendChild(el("span", null, "迁移撤回演练"));
+  h2.appendChild(el("span", "badge " + badgeCls, badgeText));
+  h2.appendChild(el("span", "muted", "耗时 " + drill.elapsed + "s"));
+  panel.appendChild(h2);
+
+  // 会话实况
+  panel.appendChild(el("h3", "sub", "三条会话（数据库实况）"));
+  const sessTable = el("table", "mini");
+  const h = el("tr");
+  ["会话", "角色", "pid", "事务", "在飞语句", "锁/等待"].forEach((c) => h.appendChild(el("th", null, c)));
+  sessTable.appendChild(h);
+  const nodesBySess = {};
+  (drill.wait_chain.nodes || []).forEach((n) => { nodesBySess[n.session] = n; });
+  Object.entries(drill.sessions || {}).forEach(([name, s]) => {
+    const tr = el("tr");
+    tr.appendChild(el("td", "sess " + name, name));
+    tr.appendChild(el("td", null, s.role));
+    tr.appendChild(el("td", null, String(s.pid)));
+    tr.appendChild(el("td", null, s.closed ? "已关闭" : (s.txn_open ? "事务打开" : "空闲")));
+    tr.appendChild(el("td", null, s.in_flight ? "执行中" : "—"));
+    const n = nodesBySess[name];
+    let lockText = "—";
+    if (n && n.lock_mode) {
+      lockText = `${n.lock_mode}（${n.granted ? "已授予" : "未授予，排队中"}）`;
+      if (n.blocker_roles && n.blocker_roles.length) {
+        lockText += `，被 ${n.blocker_roles.join("、")} 阻塞`;
+      }
+    } else if (n && n.state === "closed") {
+      lockText = "连接已关闭";
+    }
+    tr.appendChild(el("td", null, lockText));
+    sessTable.appendChild(tr);
+  });
+  panel.appendChild(sessTable);
+
+  // 等待链
+  panel.appendChild(el("h3", "sub", "等待链（谁持锁、谁在排队）"));
+  const chain = el("div", "chain-box");
+  chain.appendChild(el("div", null, drill.wait_chain.text));
+  (drill.wait_chain.edges || []).forEach((e) => {
+    const line = el("div");
+    line.appendChild(el("span", "sess " + e.from, e.from));
+    line.appendChild(el("span", "arrow", "  阻塞 →  "));
+    line.appendChild(el("span", "sess " + e.to, e.to));
+    chain.appendChild(line);
+  });
+  panel.appendChild(chain);
+
+  // 撤回核对
+  if (drill.verification) renderVerification(panel, drill.verification);
+
+  // 时间线
+  panel.appendChild(el("h3", "sub", "事件时间线"));
+  const tl = el("table");
+  const th = el("tr");
+  ["时间", "会话", "事件", "详情 / 结果"].forEach((c) => th.appendChild(el("th", null, c)));
+  tl.appendChild(th);
+  drill.events.forEach((ev) => {
+    const tr = el("tr");
+    tr.appendChild(el("td", null, ev.t.toFixed(3) + "s"));
+    tr.appendChild(el("td", "sess " + ev.session, ev.session));
+    tr.appendChild(el("td", null, DRILL_KIND_LABELS[ev.kind] || ev.kind));
+    const td = el("td");
+    if (ev.sql) td.appendChild(sqlBlock(ev.sql));
+    if (ev.detail) td.appendChild(el("div", "muted", ev.detail));
+    if (ev.error) td.appendChild(el("div", "err", (ev.pgcode ? ev.pgcode + " " : "") + ev.error));
+    if (ev.status) td.appendChild(el("div", "muted", "→ " + ev.status));
+    if (ev.columns && ev.rows) td.appendChild(rowsTable(ev.columns, ev.rows));
+    tr.appendChild(td);
+    tl.appendChild(tr);
+  });
+  panel.appendChild(tl);
+  box.appendChild(panel);
+}
+
+function renderVerification(panel, v) {
+  panel.appendChild(el("h3", "sub", "撤回核对"));
+  const timingText = v.timing === "queued" ? "时机①：迁移还在排队时撤回"
+    : v.timing === "lock_held" ? "时机②：迁移刚拿到锁时撤回"
+    : "超时清理后的核对";
+  panel.appendChild(el("div", "muted", timingText));
+
+  const checks = el("ul", "checks");
+  const structOk = v.structure && v.structure.structure_ok;
+  checks.appendChild(checkLine(
+    structOk,
+    `表结构保持原样：列为 ${v.structure ? v.structure.columns.join(", ") : "（无数据）"}`
+      + `（期望 ${v.structure ? v.structure.expected_columns.join(", ") : ""}），数据 `
+      + `${v.structure ? v.structure.row_count : "?"} 行`));
+  const s3ok = v.s3 && v.s3.ok;
+  checks.appendChild(checkLine(
+    s3ok,
+    s3ok ? `新查询 S3 解除阻塞并返回 ${v.s3.rows.length} 行结果`
+         : "新查询 S3 未成功返回：" + (v.s3 ? v.s3.error : "（无结果）")));
+  if (v.s1_probe) {
+    checks.appendChild(checkLine(
+      v.s1_probe.ok,
+      v.s1_probe.ok
+        ? `旧读 S1 未被结束，撤回后仍能在原事务中继续查询（count = ${jsonCell(v.s1_probe.rows)}）`
+        : "旧读再查询失败：" + v.s1_probe.error));
+  } else if (v.timing === "queued") {
+    checks.appendChild(el("li", "muted", "旧读 S1 已被值班员结束，无“原事务继续查询”核对项"));
+  }
+  panel.appendChild(checks);
+
+  panel.appendChild(el("div", "verdict " + (structOk && s3ok ? "pass" : "fail"),
+    structOk && s3ok ? "核对通过：撤回安全，表结构未变、新查询已返回"
+                     : "核对未全部通过，请查看时间线"));
+
+  if (v.s3 && v.s3.columns && v.s3.rows) {
+    panel.appendChild(el("div", "muted", "S3 新查询结果："));
+    panel.appendChild(rowsTable(v.s3.columns, v.s3.rows));
+  }
+}
+
+function checkLine(ok, text) {
+  const li = el("li", ok ? "ok-text" : "bad-text");
+  li.textContent = (ok ? "✓ " : "✗ ") + text;
+  return li;
+}
+
+function jsonCell(rows) {
+  try { return JSON.stringify(rows); } catch (e) { return "?"; }
+}
+
+async function drillPost(url, body) {
+  drillBusy = true;
+  setButtons(drillLast);
+  try {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    const data = await resp.json();
+    renderDrillError(resp.ok ? "" : (data.error || ("HTTP " + resp.status)));
+    if (resp.ok && data.drill) {
+      drillLast = data.drill;
+      renderDrill(drillLast);
+      // 终态曾停止轮询；重跑成功后恢复轮询
+      if (data.drill.active && !drillPoll) {
+        drillPoll = setInterval(refreshDrill, 700);
+      }
+    }
+  } catch (e) {
+    renderDrillError(String(e));
+  } finally {
+    drillBusy = false;
+    if (drillLast) setButtons(drillLast);
+  }
+}
+
+let drillLast = null;
+
+async function refreshDrill() {
+  if (drillBusy) return;
+  try {
+    const resp = await fetch("/api/drill/status");
+    const data = await resp.json();
+    drillLast = data.drill;
+    renderDrill(drillLast);
+    if (drillLast && !drillLast.active && drillPoll) {
+      clearInterval(drillPoll);
+      drillPoll = null;
+    }
+  } catch (e) {
+    $("drillStatus").textContent = "状态刷新失败：" + e;
+  }
+}
+
+$("drillStart").addEventListener("click", () =>
+  drillPost("/api/drill/start", { timeout_s: parseFloat($("drillTimeout").value) || 30 }));
+$("btnEndRead").addEventListener("click", () => drillPost("/api/drill/action", { action: "end_old_read" }));
+$("btnCancel").addEventListener("click", () => drillPost("/api/drill/action", { action: "cancel_migration" }));
+$("btnProbe").addEventListener("click", () => drillPost("/api/drill/action", { action: "probe_old_read" }));
+$("btnRelease").addEventListener("click", () => drillPost("/api/drill/action", { action: "release" }));
+
 loadPresets().catch((e) => { $("status").textContent = "样例加载失败：" + e; });
 </script>
 </body>
